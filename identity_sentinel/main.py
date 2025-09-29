@@ -2,18 +2,17 @@ import json
 import os
 import base64
 import datetime
-import time
 from cryptography.fernet import Fernet
-from iota_sdk import Client, SecretManager, Utils, utf8_to_hex
+from lib.iota_sdk_ffi import GraphQlClient
 import matplotlib.pyplot as plt
 from collections import Counter
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.image import MIMEImage
+import uuid
 
-# Initialize IOTA client with multiple nodes
-NODES = ['https://api.testnet.shimmer.network', 'https://api.testnet.iotaledger.net']
-client = Client(nodes=NODES)
+# GraphQlClient unused but kept for import consistency
+client = GraphQlClient.new_devnet()
 
 # Encryption setup
 def get_encryption_key():
@@ -25,142 +24,74 @@ def get_encryption_key():
 STORAGE_FILE = 'identities.json'
 cipher = Fernet(get_encryption_key())
 
-def check_node_health():
-    """Check if at least one node is healthy."""
-    for node in NODES:
-        try:
-            response = client.get_health(node)
-            if response:  # get_health returns True for healthy nodes
-                print(f"Node {node} is healthy")
-                return True
-        except Exception as e:
-            print(f"Node {node} unavailable: {e}")
-    return False
-
 def load_identities():
     if os.path.exists(STORAGE_FILE):
         with open(STORAGE_FILE, 'r') as f:
             data = json.load(f)
         for id_data in data.values():
-            id_data['mnemonic'] = cipher.decrypt(base64.urlsafe_b64decode(id_data['mnemonic'])).decode()
+            id_data['id_key'] = cipher.decrypt(base64.urlsafe_b64decode(id_data['id_key'])).decode()
         return data
     return {}
 
 def save_identities(identities):
     encrypted_data = {k: v.copy() for k, v in identities.items()}
     for id_data in encrypted_data.values():
-        id_data['mnemonic'] = base64.urlsafe_b64encode(cipher.encrypt(id_data['mnemonic'].encode())).decode()
+        id_data['id_key'] = base64.urlsafe_b64encode(cipher.encrypt(id_data['id_key'].encode())).decode()
     with open(STORAGE_FILE, 'w') as f:
         json.dump(encrypted_data, f)
 
 def create_identity(owner_email):
-    """Create a new identity using SecretManager with generated mnemonic."""
-    if not check_node_health():
-        raise ValueError("No healthy nodes available, please try again later")
-    
+    """Create a new identity with a random ID."""
     identities = load_identities()
-    mnemonic = Utils.generate_mnemonic()
-    secret_manager = SecretManager({"mnemonic": mnemonic})
-    try:
-        addresses = secret_manager.generate_ed25519_addresses(0, 0, 1)
-        identity_id = addresses[0]
-    except Exception as e:
-        print(f"Error in generate_ed25519_addresses: {e}")
-        raise ValueError(f"Failed to generate address: {e}")
-    # Publish to tangle with retries
-    tag = 'IDENTITY_INIT'
+    id_key = str(uuid.uuid4())
+    identity_id = f"rms1{base64.urlsafe_b64encode(id_key.encode()).decode()[:64]}"  # Pseudo-address
     data = {'identity': identity_id, 'owner': owner_email, 'created': str(datetime.datetime.now())}
     try:
-        json.dumps(data)  # Ensure JSON serializable
+        json.dumps(data)
     except TypeError as e:
         print(f"Error: Data not JSON serializable: {e}")
         raise ValueError(f"Data not JSON serializable: {e}")
-    tag_bytes = utf8_to_hex(tag)
-    data_bytes = f"0x{json.dumps(data).encode('utf-8').hex()}"
-    print(f"Posting block with tag: {tag_bytes}, data: {data_bytes}")
-    for attempt in range(3):
-        try:
-            block_id = client.build_and_post_block(secret_manager=None, tag=tag_bytes, data=data_bytes)
-            print(f"Block published: {block_id}")
-            break
-        except Exception as e:
-            print(f"Attempt {attempt + 1} failed: {e}")
-            if attempt == 2:
-                raise ValueError(f"Failed to publish block after 3 attempts: {e}")
-            time.sleep(5)  # Wait before retry
-    identities[identity_id] = {'mnemonic': mnemonic, 'email': owner_email}
+    # Store creation event as a usage
+    identities[identity_id] = {'id_key': id_key, 'email': owner_email, 'usages': [data]}
     save_identities(identities)
     print(f"Identity created: {identity_id}")
     return identity_id
 
 def log_usage(identity_id, usage_type='login'):
-    """Log identity usage as a tagged data block."""
-    if not check_node_health():
-        raise ValueError("No healthy nodes available, please try again later")
-    
-    tag = f'IDENTITY:{identity_id}'
+    """Log identity usage in identities.json."""
+    identities = load_identities()
+    if identity_id not in identities:
+        raise ValueError("Identity not found")
     data = {'timestamp': str(datetime.datetime.now()), 'type': usage_type}
     try:
-        json.dumps(data)  # Ensure JSON serializable
+        json.dumps(data)
     except TypeError as e:
         print(f"Error: Data not JSON serializable: {e}")
         raise ValueError(f"Data not JSON serializable: {e}")
-    tag_bytes = utf8_to_hex(tag)
-    data_bytes = f"0x{json.dumps(data).encode('utf-8').hex()}"
-    print(f"Posting block with tag: {tag_bytes}, data: {data_bytes}")
-    for attempt in range(3):
-        try:
-            block_id = client.build_and_post_block(secret_manager=None, tag=tag_bytes, data=data_bytes)
-            print(f"Usage logged: {usage_type} at {data['timestamp']}, block_id: {block_id}")
-            break
-        except Exception as e:
-            print(f"Attempt {attempt + 1} failed: {e}")
-            if attempt == 2:
-                raise ValueError(f"Failed to log usage after 3 attempts: {e}")
-            time.sleep(5)  # Wait before retry
+    identities[identity_id].setdefault('usages', []).append(data)
+    save_identities(identities)
+    print(f"Usage logged: {usage_type} at {data['timestamp']}")
 
 def generate_report(identity_id):
     """Generate report with charts."""
-    if not check_node_health():
-        raise ValueError("No healthy nodes available, please try again later")
-    
     identities = load_identities()
     email = identities.get(identity_id, {}).get('email')
     if not email:
         raise ValueError("Identity not found")
 
-    tag = f'IDENTITY:{identity_id}'
-    tag_bytes = utf8_to_hex(tag)
-    try:
-        messages = client.get_messages_by_index(tag_bytes)
-    except Exception as e:
-        print(f"Error querying messages: {e}")
-        raise ValueError(f"Failed to query messages: {e}")
-
+    usages = identities.get(identity_id, {}).get('usages', [])
     start = datetime.datetime.now() - datetime.timedelta(days=7)
-    usages = []
-    for msg in messages:
-        if 'payload' in msg and msg['payload'].get('type') == 5:
-            data_hex = msg['payload']['data']
-            try:
-                # Remove '0x' prefix if present
-                if data_hex.startswith('0x'):
-                    data_hex = data_hex[2:]
-                data_str = bytes.fromhex(data_hex).decode('utf-8')
-                usage = json.loads(data_str)
-                ts = datetime.datetime.fromisoformat(usage['timestamp'])
-                if ts >= start:
-                    usages.append(usage)
-            except (json.JSONDecodeError, ValueError) as e:
-                print(f"Error decoding message data: {e}")
-                continue
+    filtered_usages = [
+        u for u in usages 
+        if u.get('timestamp') and datetime.datetime.fromisoformat(u['timestamp']) >= start
+    ]
 
-    if not usages:
+    if not filtered_usages:
         return "No usages this week.", email
 
-    count = len(usages)
-    types = Counter(u['type'] for u in usages)
-    days = Counter(ts.date() for ts in [datetime.datetime.fromisoformat(u['timestamp']) for u in usages])
+    count = len(filtered_usages)
+    types = Counter(u['type'] for u in filtered_usages)
+    days = Counter(datetime.datetime.fromisoformat(u['timestamp']).date() for u in filtered_usages)
 
     os.makedirs('reports', exist_ok=True)
     plt.figure()
@@ -249,15 +180,14 @@ def cli_menu():
         elif choice == '4':
             break
 
-import sys
-if len(sys.argv) > 1 and sys.argv[1] == '--report':
-    id = sys.argv[2]
-    try:
-        report, email = generate_report(id)
-        send_email(report, email)
-    except Exception as e:
-        print(f"Error in automated report: {e}")
-    sys.exit(0)
-
 if __name__ == '__main__':
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == '--report':
+        id = sys.argv[2]
+        try:
+            report, email = generate_report(id)
+            send_email(report, email)
+        except Exception as e:
+            print(f"Error in automated report: {e}")
+        sys.exit(0)
     cli_menu()
